@@ -1,0 +1,73 @@
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from app.core.db import get_db
+from app.models import Company, Interaction, Lead
+from app.schemas.lead import (
+    InteractionCreate,
+    InteractionOut,
+    LeadCreate,
+    LeadDetailOut,
+    LeadOut,
+)
+
+router = APIRouter()
+
+
+@router.get("", response_model=list[LeadOut])
+def list_leads(
+    status: str | None = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """List leads, 20 at a time. Optionally filter by status."""
+    query = select(Lead).options(joinedload(Lead.company)).order_by(Lead.id)
+    if status:
+        query = query.where(Lead.status == status)
+    return db.scalars(query.offset(skip).limit(limit)).all()
+
+
+@router.get("/{lead_id}", response_model=LeadDetailOut)
+def get_lead(lead_id: int, db: Session = Depends(get_db)):
+    """One lead with its company and all its messages, oldest first."""
+    query = (
+        select(Lead)
+        .options(joinedload(Lead.company), selectinload(Lead.interactions))
+        .where(Lead.id == lead_id)
+    )
+    lead = db.scalar(query)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    lead.interactions.sort(key=lambda i: i.occurred_at)
+    return lead
+
+
+
+@router.post("", response_model=LeadOut, status_code=201)
+def create_lead(payload: LeadCreate, db: Session = Depends(get_db)):
+    """Create a new lead."""
+    if db.scalar(select(Lead).where(Lead.email == payload.email)):
+        raise HTTPException(status_code=409, detail="A lead with this email already exists")
+    if payload.company_id is not None and db.get(Company, payload.company_id) is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    lead = Lead(**payload.model_dump())
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead
+
+
+@router.post("/{lead_id}/interactions", response_model=InteractionOut, status_code=201)
+def add_interaction(lead_id: int, payload: InteractionCreate, db: Session = Depends(get_db)):
+    """Record a new email, call, meeting or web visit for a lead."""
+    if db.get(Lead, lead_id) is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    interaction = Interaction(lead_id=lead_id, **payload.model_dump(exclude_none=True))
+    db.add(interaction)
+    db.commit()
+    db.refresh(interaction)
+    return interaction
