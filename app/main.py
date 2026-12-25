@@ -1,13 +1,14 @@
 from fastapi import Depends, FastAPI
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from app.routers import leads
+from app.routers import insights, leads
 
 from app.core.config import settings
 from app.core.db import get_db
 
 app = FastAPI(title=settings.app_name)
 app.include_router(leads.router, prefix="/leads", tags=["leads"])
+app.include_router(insights.router, prefix="/insights", tags=["insights"])
 
 
 @app.get("/health")

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
+from app.services.scoring import calculate_score
 
 from app.core.db import get_db
 from app.models import Company, Interaction, Lead
@@ -71,3 +72,16 @@ def add_interaction(lead_id: int, payload: InteractionCreate, db: Session = Depe
     db.commit()
     db.refresh(interaction)
     return interaction
+
+@router.get("/{lead_id}/score")
+def score_lead(lead_id: int, db: Session = Depends(get_db)):
+    """Score one lead and explain the result."""
+    query = (
+        select(Lead)
+        .options(joinedload(Lead.company), selectinload(Lead.interactions))
+        .where(Lead.id == lead_id)
+    )
+    lead = db.scalar(query)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return {"lead_id": lead.id, "name": lead.name, **calculate_score(lead)}
