@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.core.db import get_db
 from app.models import Lead
 from app.services.scoring import calculate_score
+from app.services.score_store import recalculate_all
 
 router = APIRouter()
 
@@ -41,3 +42,9 @@ def priority_leads(
 
     results.sort(key=lambda r: r["score"], reverse=True)
     return results[:limit]
+
+
+@router.post("/recalculate")
+def recalculate(db: Session = Depends(get_db)):
+    """Score all active leads. Saves a new row only when a score changed."""
+    return recalculate_all(db)

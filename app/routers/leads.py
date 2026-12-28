@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 from app.services.scoring import calculate_score
+from app.models import Company, Interaction, Lead, LeadScore
+from app.services.score_store import save_score
 
 from app.core.db import get_db
 from app.models import Company, Interaction, Lead
@@ -85,3 +87,48 @@ def score_lead(lead_id: int, db: Session = Depends(get_db)):
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not found")
     return {"lead_id": lead.id, "name": lead.name, **calculate_score(lead)}
+
+@router.post("/{lead_id}/score", status_code=201)
+def save_lead_score(lead_id: int, db: Session = Depends(get_db)):
+    """Score one lead. Saves a new row only if the score changed."""
+    query = (
+        select(Lead)
+        .options(joinedload(Lead.company), selectinload(Lead.interactions))
+        .where(Lead.id == lead_id)
+    )
+    lead = db.scalar(query)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    row, created = save_score(db, lead)
+    db.commit()
+    db.refresh(row)
+    return {
+        "lead_id": lead.id,
+        "score": row.score,
+        "tier": row.tier,
+        "factors": row.factors,
+        "new_row_saved": created,
+    }
+
+
+@router.get("/{lead_id}/score-history")
+def score_history(lead_id: int, db: Session = Depends(get_db)):
+    """Every saved score for a lead, newest first."""
+    if db.get(Lead, lead_id) is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    query = (
+        select(LeadScore)
+        .where(LeadScore.lead_id == lead_id)
+        .order_by(LeadScore.computed_at.desc(), LeadScore.id.desc())
+    )
+    rows = db.scalars(query).all()
+    return [
+        {
+            "score": r.score,
+            "tier": r.tier,
+            "factors": r.factors,
+            "signals": r.signals,
+            "computed_at": r.computed_at,
+        }
+        for r in rows
+    ]
