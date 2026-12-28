@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.services.scoring import calculate_score
 from app.models import Company, Interaction, Lead, LeadScore
 from app.services.score_store import save_score
+from app.services.signal_store import analyze_lead, latest_signals
 
 from app.core.db import get_db
 from app.models import Company, Interaction, Lead
@@ -132,3 +133,52 @@ def score_history(lead_id: int, db: Session = Depends(get_db)):
         }
         for r in rows
     ]
+
+
+@router.post("/{lead_id}/analyze")
+def analyze_lead_endpoint(lead_id: int, force: bool = False, db: Session = Depends(get_db)):
+    """Read the lead's conversation with the LLM. Skips the call if nothing is new."""
+    lead = db.scalar(
+        select(Lead).options(selectinload(Lead.interactions)).where(Lead.id == lead_id)
+    )
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    try:
+        row, created = analyze_lead(db, lead, force)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=502, detail="The AI service failed. Try again in a minute.")
+
+    if row is None:
+        return {"lead_id": lead.id, "analyzed": False, "reason": "The lead has not written anything yet"}
+
+    db.commit()
+    db.refresh(row)
+    return {
+        "lead_id": lead.id,
+        "analyzed": True,
+        "new_analysis": created,
+        "interest": row.interest,
+        "urgency": row.urgency,
+        "sentiment": row.sentiment,
+        "details": row.details,
+    }
+
+
+@router.get("/{lead_id}/signals")
+def get_signals(lead_id: int, db: Session = Depends(get_db)):
+    """The latest saved analysis for a lead."""
+    if db.get(Lead, lead_id) is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    row = latest_signals(db, lead_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="No analysis yet. Run POST /leads/{id}/analyze first")
+    return {
+        "lead_id": lead_id,
+        "interest": row.interest,
+        "urgency": row.urgency,
+        "sentiment": row.sentiment,
+        "details": row.details,
+        "analyzed_at": row.created_at,
+    }
