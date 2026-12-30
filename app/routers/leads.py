@@ -87,7 +87,11 @@ def score_lead(lead_id: int, db: Session = Depends(get_db)):
     lead = db.scalar(query)
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead not found")
-    return {"lead_id": lead.id, "name": lead.name, **calculate_score(lead)}
+    return {
+        "lead_id": lead.id,
+        "name": lead.name,
+        **calculate_score(lead, signals=latest_signals(db, lead.id)),
+    }
 
 @router.post("/{lead_id}/score", status_code=201)
 def save_lead_score(lead_id: int, db: Session = Depends(get_db)):

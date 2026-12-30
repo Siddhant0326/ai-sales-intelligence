@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 TARGET_INDUSTRIES = {"Logistics", "Retail", "Manufacturing", "IT Services"}
 
-# keyword -> points. Only messages FROM the lead (inbound) are checked.
+# Fallback only: used for leads the LLM has not analyzed yet.
 POSITIVE_KEYWORDS = {
     "pricing": 8,
     "decide": 6,
@@ -58,10 +58,32 @@ def _tier(score):
     return "cold"
 
 
-def calculate_score(lead, now=None):
+def _keyword_intent(inbound):
+    text = " ".join(i.content.lower() for i in inbound)
+    positive = _find_keywords(text, POSITIVE_KEYWORDS)
+    negative = _find_keywords(text, NEGATIVE_KEYWORDS)
+    raw = sum(POSITIVE_KEYWORDS[k] for k in positive) - sum(
+        NEGATIVE_KEYWORDS[k] for k in negative
+    )
+    return max(0, min(raw, 25)), positive, negative
+
+
+def _llm_intent(signals):
+    details = signals.details or {}
+    buying = details.get("buying_signals", [])
+    objections = details.get("objections", [])
+    points = {"interested": 12, "unsure": 5, "not_interested": 0}.get(signals.interest, 0)
+    points += {"high": 8, "medium": 4, "low": 0}.get(signals.urgency, 0)
+    points += min(len(buying), 3) * 2
+    points -= min(len(objections), 3) * 2
+    return max(0, min(points, 25)), buying, objections
+
+
+def calculate_score(lead, now=None, signals=None):
     """Score one lead from 0 to 100 and explain why.
 
     Expects lead.company and lead.interactions to be loaded.
+    `signals` is the lead's latest LLM analysis (a LeadSignal row), or None.
     """
     now = now or datetime.now(timezone.utc)
     interactions = lead.interactions
@@ -88,31 +110,33 @@ def calculate_score(lead, now=None):
         days_since = None
         recency = 0
 
-    # 4. Intent (max 25): what did the lead actually say?
-    text = " ".join(i.content.lower() for i in inbound)
-    positive = _find_keywords(text, POSITIVE_KEYWORDS)
-    negative = _find_keywords(text, NEGATIVE_KEYWORDS)
-    intent_raw = sum(POSITIVE_KEYWORDS[k] for k in positive) - sum(
-        NEGATIVE_KEYWORDS[k] for k in negative
-    )
-    intent = max(0, min(intent_raw, 25))
+    # 4. Intent (max 25): from the LLM if we have it, else from keywords
+    signal_info = {}
+    if signals is not None:
+        intent, positive, negative = _llm_intent(signals)
+        capped = signals.interest == "not_interested"
+        source = "llm"
+        signal_info = {"interest": signals.interest, "urgency": signals.urgency}
+    else:
+        intent, positive, negative = _keyword_intent(inbound)
+        capped = bool(negative)
+        source = "keywords"
 
-    # Small bonus: a lead who said "no" should not look attractive just because
-    # they replied recently
     total = fit + engagement + recency + intent
-    if negative:
-        total = min(total, 25)
+    if capped:
+        total = min(total, 25)  # a lead who said no should not look attractive
 
     score = round(max(0, min(total, 100)), 1)
     return {
         "score": score,
         "tier": _tier(score),
+        "intent_source": source,
         "factors": {
             "fit": fit,
             "engagement": engagement,
             "recency": round(recency, 1),
             "intent": intent,
         },
-        "signals": {"positive": positive, "negative": negative},
+        "signals": {"positive": positive, "negative": negative, **signal_info},
         "days_since_last_contact": None if days_since is None else round(days_since, 1),
     }

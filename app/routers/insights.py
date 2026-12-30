@@ -6,6 +6,7 @@ from app.core.db import get_db
 from app.models import Lead
 from app.services.scoring import calculate_score
 from app.services.score_store import recalculate_all
+from app.services.signal_store import analyze_pending, latest_signals_map
 
 router = APIRouter()
 
@@ -23,10 +24,11 @@ def priority_leads(
         .where(Lead.status.not_in(["won", "lost"]))
     )
     leads = db.scalars(query).all()
+    signals_by_lead = latest_signals_map(db)
 
     results = []
     for lead in leads:
-        result = calculate_score(lead)
+        result = calculate_score(lead, signals=signals_by_lead.get(lead.id))
         if tier and result["tier"] != tier:
             continue
         results.append(
@@ -48,3 +50,8 @@ def priority_leads(
 def recalculate(db: Session = Depends(get_db)):
     """Score all active leads. Saves a new row only when a score changed."""
     return recalculate_all(db)
+
+@router.post("/analyze-pending")
+def analyze_pending_endpoint(limit: int = Query(10, ge=1, le=50), db: Session = Depends(get_db)):
+    """Run the LLM on leads with new messages. At most `limit` calls per request."""
+    return analyze_pending(db, limit)

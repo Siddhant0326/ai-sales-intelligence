@@ -3,6 +3,9 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models import Lead, LeadScore
 from app.services.scoring import calculate_score
+from app.services.signal_store import latest_signals, latest_signals_map
+
+_UNSET = object()
 
 
 def latest_score(db: Session, lead_id: int) -> LeadScore | None:
@@ -15,13 +18,15 @@ def latest_score(db: Session, lead_id: int) -> LeadScore | None:
     return db.scalar(query)
 
 
-def save_score(db: Session, lead: Lead) -> tuple[LeadScore, bool]:
-    """Score a lead. Add a new row only if the result changed.
+def save_score(db: Session, lead: Lead, signals=_UNSET) -> tuple[LeadScore, bool]:
+    """Score a lead using its latest LLM analysis. Add a row only if the result changed.
 
-    Returns (row, created). If nothing changed, row is the existing latest
-    row and created is False. The caller commits.
+    Returns (row, created). The caller commits.
     """
-    result = calculate_score(lead)
+    if signals is _UNSET:
+        signals = latest_signals(db, lead.id)
+
+    result = calculate_score(lead, signals=signals)
     latest = latest_score(db, lead.id)
 
     if (
@@ -52,10 +57,11 @@ def recalculate_all(db: Session) -> dict:
         .where(Lead.status.not_in(["won", "lost"]))
     )
     leads = db.scalars(query).all()
+    signals_by_lead = latest_signals_map(db)
 
     new_scores = 0
     for lead in leads:
-        _, created = save_score(db, lead)
+        _, created = save_score(db, lead, signals_by_lead.get(lead.id))
         if created:
             new_scores += 1
     db.commit()

@@ -1,5 +1,5 @@
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
 
 from app.models import Lead, LeadSignal
 from app.services.signals import extract_signals
@@ -41,3 +41,40 @@ def analyze_lead(db: Session, lead: Lead, force: bool = False):
     )
     db.add(row)
     return row, True
+
+def latest_signals_map(db: Session) -> dict:
+    """Latest analysis for every lead, in one query: {lead_id: LeadSignal}."""
+    newest_ids = select(func.max(LeadSignal.id)).group_by(LeadSignal.lead_id)
+    rows = db.scalars(select(LeadSignal).where(LeadSignal.id.in_(newest_ids))).all()
+    return {row.lead_id: row for row in rows}
+
+
+def analyze_pending(db: Session, limit: int = 10) -> dict:
+    """Run the LLM on active leads that have new messages, at most `limit` calls."""
+    query = (
+        select(Lead)
+        .options(selectinload(Lead.interactions))
+        .where(Lead.status.not_in(["won", "lost"]))
+        .order_by(Lead.id)
+    )
+    leads = db.scalars(query).all()
+
+    analyzed = 0
+    nothing_to_do = 0
+    stopped_by = None
+    for lead in leads:
+        if analyzed >= limit:
+            stopped_by = "limit"
+            break
+        try:
+            _, created = analyze_lead(db, lead)
+        except Exception as exc:
+            db.rollback()
+            stopped_by = f"error: {type(exc).__name__}"
+            break
+        if created:
+            db.commit()
+            analyzed += 1
+        else:
+            nothing_to_do += 1
+    return {"analyzed": analyzed, "already_up_to_date_or_no_messages": nothing_to_do, "stopped_by": stopped_by}
