@@ -1,10 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 from app.services.scoring import calculate_score
 from app.models import Company, Interaction, Lead, LeadScore
 from app.services.score_store import save_score
 from app.services.signal_store import analyze_lead, latest_signals
+from app.services.pipeline import process_lead
+from app.services.recommend import (
+    generate_recommendation,
+    latest_recommendation,
+    recommendation_to_dict,
+)
 
 from app.core.db import get_db
 from app.models import Company, Interaction, Lead
@@ -65,8 +71,13 @@ def create_lead(payload: LeadCreate, db: Session = Depends(get_db)):
 
 
 @router.post("/{lead_id}/interactions", response_model=InteractionOut, status_code=201)
-def add_interaction(lead_id: int, payload: InteractionCreate, db: Session = Depends(get_db)):
-    """Record a new email, call, meeting or web visit for a lead."""
+def add_interaction(
+    lead_id: int,
+    payload: InteractionCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Record a new email, call, meeting or web visit. Analysis and scoring run in the background."""
     if db.get(Lead, lead_id) is None:
         raise HTTPException(status_code=404, detail="Lead not found")
 
@@ -74,6 +85,8 @@ def add_interaction(lead_id: int, payload: InteractionCreate, db: Session = Depe
     db.add(interaction)
     db.commit()
     db.refresh(interaction)
+
+    background_tasks.add_task(process_lead, lead_id)
     return interaction
 
 @router.get("/{lead_id}/score")
@@ -186,3 +199,35 @@ def get_signals(lead_id: int, db: Session = Depends(get_db)):
         "details": row.details,
         "analyzed_at": row.created_at,
     }
+
+@router.post("/{lead_id}/recommend")
+def recommend_for_lead(lead_id: int, force: bool = False, db: Session = Depends(get_db)):
+    """Suggest the next best action for a lead. Never sends anything."""
+    lead = db.scalar(
+        select(Lead)
+        .options(joinedload(Lead.company), selectinload(Lead.interactions))
+        .where(Lead.id == lead_id)
+    )
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    try:
+        rec, created = generate_recommendation(db, lead, force)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=502, detail="The AI service failed. Try again in a minute.")
+
+    db.commit()
+    db.refresh(rec)
+    return recommendation_to_dict(rec, created)
+
+
+@router.get("/{lead_id}/recommendation")
+def get_recommendation(lead_id: int, db: Session = Depends(get_db)):
+    """The most recent recommendation for a lead."""
+    if db.get(Lead, lead_id) is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    rec = latest_recommendation(db, lead_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="No recommendation yet. Run POST /leads/{id}/recommend first")
+    return recommendation_to_dict(rec)
